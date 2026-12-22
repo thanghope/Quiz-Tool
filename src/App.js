@@ -1,172 +1,177 @@
-import React, { useState, useEffect } from "react";
-import mammoth from "mammoth";
+import React, { useCallback, useEffect, useState } from "react";
+import Home from "./components/Home";
+import Review from "./components/Review";
+import Exam from "./components/Exam";
+import Settings from "./components/Settings";
+import { DEFAULT_MODEL } from "./lib/ai";
+import { newAttempt, summarize } from "./lib/exam";
+import { load, save } from "./lib/storage";
 
-function shuffleArray(array) {
-  const arr = [...array];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
+const usageTotal = () => {
+  const u = load("qt.usage", { in: 0, out: 0 });
+  return u.in + u.out;
+};
 
-function parseQuestions(rawText) {
-  const questions = [];
-  const blocks = rawText.split(/\n(?=\d+\))/);
-
-  for (const block of blocks) {
-    const lines = block.trim().split("\n");
-    if (lines.length < 5) continue;
-
-    const questionLine = lines[0];
-    const options = lines.slice(1, 5);
-    const answerLine = lines.find((line) =>
-      line.toLowerCase().includes("đáp án")
-    );
-
-    if (!answerLine) continue;
-
-    const correctLetter = answerLine
-      .slice(answerLine.indexOf(":") + 1)
-      .trim()
-      .toUpperCase();
-
-    const correctOption = options.find(
-      (opt) => opt.trim().toUpperCase().startsWith(correctLetter)
-    );
-
-    questions.push({
-      question: questionLine,
-      options: shuffleArray(options),
-      answer: correctOption,
-      userAnswer: "",
-    });
-  }
-
-  return questions;
-}
-
-export default function QuizGenerator() {
-  const [inputText, setInputText] = useState("");
-  const [quiz, setQuiz] = useState([]);
-  const [submitted, setSubmitted] = useState(false);
-  const [timeLeft, setTimeLeft] = useState(null);
-
-  const handleGenerate = () => {
-    const parsed = parseQuestions(inputText);
-    setQuiz(parsed);
-    setSubmitted(false);
-    setTimeLeft(parsed.length * 60); // 60 giây mỗi câu
-  };
-
-  const handleSelect = (qIdx, option) => {
-    const updatedQuiz = [...quiz];
-    updatedQuiz[qIdx].userAnswer = option;
-    setQuiz(updatedQuiz);
-  };
-
-  const score = quiz.filter((q) => q.answer === q.userAnswer).length;
+export default function App() {
+  const [ai, setAi] = useState(() => load("qt.ai", { key: "", model: DEFAULT_MODEL }));
+  const [showSettings, setShowSettings] = useState(false);
+  const [usage, setUsage] = useState(usageTotal);
+  const [screen, setScreen] = useState("home");
+  const [draft, setDraft] = useState(() => ({ text: load("qt.draft", ""), images: [], media: [], title: "" }));
+  const [quiz, setQuiz] = useState(null);
+  const [attempt, setAttempt] = useState(() => load("qt.attempt", null));
+  const [saved, setSaved] = useState(() => load("qt.sets", []));
+  const [storageFull, setStorageFull] = useState(false);
 
   useEffect(() => {
-    if (timeLeft === null || submitted) return;
-    if (timeLeft <= 0) {
-      setSubmitted(true);
-      return;
-    }
-    const timer = setInterval(() => {
-      setTimeLeft((prev) => prev - 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [timeLeft, submitted]);
+    const on = () => setUsage(usageTotal());
+    window.addEventListener("qt-usage", on);
+    return () => window.removeEventListener("qt-usage", on);
+  }, []);
+  useEffect(() => void save("qt.draft", draft.images.length ? null : draft.text), [draft.text, draft.images]);
+  useEffect(() => void save("qt.attempt", attempt), [attempt]);
+  useEffect(() => setStorageFull(!save("qt.sets", saved)), [saved]);
 
-  const formatTime = (t) => {
-    const m = Math.floor(t / 60);
-    const s = t % 60;
-    return `${m}:${s.toString().padStart(2, "0")}`;
+  // đề đang sửa / đang làm được đồng bộ vào thư viện
+  const upsert = useCallback((z, patch) => {
+    setSaved((list) => {
+      const old = list.find((s) => s.id === z.id);
+      const next = { ...old, ...z, ...patch };
+      return old ? list.map((s) => (s.id === z.id ? next : s)) : [next, ...list].slice(0, 30);
+    });
+  }, []);
+  useEffect(() => {
+    if (quiz && screen === "review") upsert(quiz);
+  }, [quiz, screen, upsert]);
+
+  // ghi điểm cao nhất
+  useEffect(() => {
+    if (!attempt?.finishedAt || attempt.partial) return;
+    const { score10 } = summarize(attempt, attempt.quiz.questions);
+    if (score10 !== null)
+      setSaved((list) =>
+        list.map((s) => (s.id === attempt.quiz.id ? { ...s, best: Math.max(s.best ?? 0, score10) } : s))
+      );
+  }, [attempt?.finishedAt]);
+
+  const go = (s) => {
+    setScreen(s);
+    window.scrollTo(0, 0);
+  };
+  const openReview = (z) => {
+    setQuiz(z);
+    go("review");
+  };
+  const fromQuestions = (questions, images, title) =>
+    openReview({
+      id: `z${Date.now().toString(36)}`,
+      title: title || `Đề ngày ${new Date().toLocaleDateString("vi-VN")}`,
+      questions,
+      images,
+    });
+  const start = (z, settings, subset) => {
+    const doing = attempt && !attempt.finishedAt && Object.keys(attempt.answers).length > 0;
+    if (doing && !window.confirm(`Bài “${attempt.quiz.title}” đang làm dở sẽ bị bỏ. Tiếp tục?`)) return;
+    setAttempt(newAttempt(z, settings, subset));
+    go("exam");
+  };
+  const addExplain = (id, explain) => {
+    const patch = (z) => ({ ...z, questions: z.questions.map((q) => (q.id === id ? { ...q, explain } : q)) });
+    setAttempt((a) => ({ ...a, quiz: patch(a.quiz) }));
+    setSaved((list) => list.map((s) => (s.id === attempt.quiz.id ? patch(s) : s)));
   };
 
-  const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    const arrayBuffer = await file.arrayBuffer();
-    const result = await mammoth.extractRawText({ arrayBuffer });
-    setInputText(result.value);
-  };
+  const pending = attempt && !attempt.finishedAt;
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-white text-gray-900 dark:text-gray-100 p-4">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <h1 className="text-3xl font-bold text-center">📝 Tạo đề trắc nghiệm</h1>
-
-        <textarea
-          className="w-full h-48 p-3 border rounded bg-white dark:bg-gray-800 shadow-sm"
-          placeholder="Dán văn bản câu hỏi vào đây"
-          value={inputText}
-          onChange={(e) => setInputText(e.target.value)}
-        ></textarea>
-
-        <input type="file" accept=".docx" onChange={handleFileUpload} className="mt-2" />
-
-        <button
-          onClick={handleGenerate}
-          className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-2xl shadow transition w-full"
-        >
-          🚀 Tạo đề trắc nghiệm
+    <>
+      <header className="top">
+        <button className="brand" onClick={() => go("home")}>
+          <span className="bubble filled" aria-hidden="true" />
+          Quiz Tool
         </button>
+        <span className="spacer" />
+        {usage > 0 && <span className="usage">{usage.toLocaleString("vi-VN")} token</span>}
+        <button className="btn" onClick={() => setShowSettings(true)}>
+          Cài đặt AI
+        </button>
+      </header>
 
-        {quiz.length > 0 && (
-          <div className="space-y-6">
-            {!submitted && timeLeft !== null && (
-              <div className="text-lg font-semibold text-center">
-                ⏱ Thời gian còn lại: {formatTime(timeLeft)}
-              </div>
-            )}
+      {storageFull && (
+        <p className="note warn narrow">Bộ nhớ trình duyệt đã đầy. Xoá bớt đề đã lưu (đề có nhiều hình chiếm nhiều chỗ).</p>
+      )}
 
-            {quiz.map((q, idx) => (
-              <div key={idx} className="border border-gray-300 p-4 rounded-xl shadow bg-white">
-                <p className="font-semibold mb-2">{q.question}</p>
-                <div className="grid grid-cols-2 gap-2">
-                  {q.options.map((opt, i) => (
-                    <button
-                      key={i}
-                      onClick={() => handleSelect(idx, opt[0].toUpperCase())}
-                      className={`p-3 rounded-xl border transition font-medium text-left ${
-                        q.userAnswer === opt[0].toUpperCase()
-                          ? "bg-green-100 border-green-500 text-green-700 shadow"
-                          : "hover:bg-gray-100 border-gray-300"
-                      }`}
-                    >
-                      {opt}
-                    </button>
-                  ))}
-                </div>
-                {submitted && (
-                  <p className="mt-3 text-sm text-gray-600">
-                    Đáp án đúng:{" "}
-                    <b className="text-green-700">{q.answer}</b>
-                  </p>
-                )}
-              </div>
-            ))}
-
-            {!submitted && (
-              <button
-                onClick={() => setSubmitted(true)}
-                className="w-full py-3 bg-green-600 hover:bg-green-700 text-white rounded-xl font-semibold shadow"
-              >
-                ✅ Nộp bài
+      {screen === "home" && (
+        <>
+          {pending && (
+            <div className="note narrow resume">
+              Bạn đang làm dở “{attempt.quiz.title}”.
+              <button className="btn primary" onClick={() => go("exam")}>
+                Làm tiếp
               </button>
-            )}
+              <button className="link danger" onClick={() => setAttempt(null)}>
+                Bỏ bài này
+              </button>
+            </div>
+          )}
+          <Home
+            draft={draft}
+            setDraft={setDraft}
+            ai={ai}
+            needKey={() => setShowSettings(true)}
+            onQuiz={fromQuestions}
+            saved={saved}
+            onEdit={openReview}
+            onOpen={(s) =>
+              start(s, {
+                mode: "exam",
+                shuffleQ: true,
+                shuffleO: true,
+                saPoints: 0.25,
+                ...load("qt.settings", {}),
+                minutes: s.questions.length,
+              })
+            }
+            onDelete={(s) =>
+              window.confirm(`Xoá đề “${s.title}”?`) && setSaved((l) => l.filter((x) => x.id !== s.id))
+            }
+          />
+        </>
+      )}
+      {screen === "review" && quiz && (
+        <Review
+          quiz={quiz}
+          setQuiz={setQuiz}
+          ai={ai}
+          needKey={() => setShowSettings(true)}
+          onStart={(settings) => start(quiz, settings)}
+          onBack={() => go("home")}
+        />
+      )}
+      {screen === "exam" && attempt && (
+        <Exam
+          key={attempt.startedAt}
+          attempt={attempt}
+          setAttempt={setAttempt}
+          ai={ai}
+          needKey={() => setShowSettings(true)}
+          onExit={() => go("home")}
+          onRetry={(subset) => start(attempt.quiz, attempt.settings, subset)}
+          onExplain={addExplain}
+        />
+      )}
 
-            {submitted && (
-              <div className="text-xl font-bold text-center text-blue-700">
-                🎉 Bạn đúng {score}/{quiz.length} câu
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
+      {showSettings && (
+        <Settings
+          ai={ai}
+          onClose={() => setShowSettings(false)}
+          onSave={(next) => {
+            setAi(next);
+            save("qt.ai", next);
+            setShowSettings(false);
+          }}
+        />
+      )}
+    </>
   );
 }

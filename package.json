@@ -1,9 +1,11 @@
 {
   "name": "quiz-tool",
   "homepage": "https://thanghope.github.io/Quiz-Tool",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "dependencies": {
+    "jszip": "^3.10.1",
+    "katex": "^0.19.1",
     "mammoth": "^1.5.2",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
@@ -12,9 +14,9 @@
   "scripts": {
     "start": "react-scripts start",
     "build": "react-scripts build",
+    "test": "react-scripts test",
     "predeploy": "npm run build",
-"deploy": "gh-pages -d build"
-
+    "deploy": "gh-pages -d build"
   },
   "browserslist": {
     "production": [
